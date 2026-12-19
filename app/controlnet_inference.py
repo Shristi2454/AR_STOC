@@ -1,9 +1,7 @@
 import os
 from typing import Optional
 
-import torch
 from PIL import Image
-from PIL import ImageFilter, ImageDraw
 
 from diffusers import (
     ControlNetModel,
@@ -11,31 +9,37 @@ from diffusers import (
 )
 from controlnet_aux import OpenposeDetector
 
+try:
+    from .tryon_common import (
+        INPAINT_MODEL_ID,
+        NEGATIVE_PROMPT,
+        attach_ip_adapter,
+        composite_on_original,
+        device_and_dtype,
+        garment_prompt_image,
+        load_image_encoder,
+        person_garment_mask,
+        working_size,
+    )
+except ImportError:
+    from tryon_common import (
+        INPAINT_MODEL_ID,
+        NEGATIVE_PROMPT,
+        attach_ip_adapter,
+        composite_on_original,
+        device_and_dtype,
+        garment_prompt_image,
+        load_image_encoder,
+        person_garment_mask,
+        working_size,
+    )
+
 
 # -----------------------------
 # Environment tweaks
 # -----------------------------
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 os.environ["XFORMERS_DISABLED"] = os.environ.get("XFORMERS_DISABLED", "1")
-
-
-# -----------------------------
-# Auto cloth mask (same idea as before)
-# -----------------------------
-def generate_cloth_mask(cloth_image: Image.Image) -> Image.Image:
-    """
-    Auto-generate cloth mask from the clothing image.
-
-    Assumes white / light background and darker clothing.
-    White background -> 0 (keep)
-    Clothing region  -> 255 (inpaint)
-    """
-    gray = cloth_image.convert("L")
-
-    # Threshold: tweak 240–255 if needed for your dataset
-    mask = gray.point(lambda p: 255 if p < 250 else 0)
-    mask = mask.convert("L")
-    return mask
 
 
 # -----------------------------
@@ -47,44 +51,40 @@ OPENPOSE_DETECTOR: Optional[OpenposeDetector] = None
 
 def _load_models():
     """
-    Load ControlNet (OpenPose) and SD Inpaint pipeline, once.
+    Load ControlNet (OpenPose) + SD Inpaint + IP-Adapter, once.
     """
     global CONTROLNET_PIPE, OPENPOSE_DETECTOR
 
     if CONTROLNET_PIPE is not None and OPENPOSE_DETECTOR is not None:
         return
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    dtype = torch.float16 if device == "cuda" else torch.float32
-
+    device, dtype = device_and_dtype()
     print(f"[ControlNet] Loading models on {device} with dtype={dtype}...")
 
-    # 1) OpenPose ControlNet backbone
+    # 1) OpenPose ControlNet: keeps the body pose
     controlnet = ControlNetModel.from_pretrained(
         "lllyasviel/sd-controlnet-openpose",
         torch_dtype=dtype,
     )
 
-    # 2) Stable Diffusion Inpaint model with ControlNet
+    # 2) SD Inpaint + ControlNet. Safety checker off for research use
+    #    (it was blacking out some outputs).
     pipe = StableDiffusionControlNetInpaintPipeline.from_pretrained(
-        "runwayml/stable-diffusion-inpainting",
+        INPAINT_MODEL_ID,
         controlnet=controlnet,
+        image_encoder=load_image_encoder(dtype),
+        safety_checker=None,
+        requires_safety_checker=False,
         torch_dtype=dtype,
     )
 
-    # Optional: disable safety checker (for research use)
-    def dummy_safety(images, **kwargs):
-        return images, [False] * len(images)
-
-    pipe.safety_checker = dummy_safety
-
+    # 3) IP-Adapter: feeds the garment image to the model as an image prompt
+    attach_ip_adapter(pipe)
     pipe.to(device)
 
-    # 3) OpenPose detector (to turn person image into pose map)
-    openpose = OpenposeDetector.from_pretrained("lllyasviel/ControlNet")
-
+    # 4) OpenPose detector (person image -> pose map)
+    OPENPOSE_DETECTOR = OpenposeDetector.from_pretrained("lllyasviel/ControlNet")
     CONTROLNET_PIPE = pipe
-    OPENPOSE_DETECTOR = openpose
 
     print("[ControlNet] Models loaded.")
 
@@ -96,70 +96,69 @@ def run_controlnet_tryon(
     person_image: Image.Image,
     cloth_image: Image.Image,
     mask_image: Optional[Image.Image] = None,
-    pose_json: Optional[str] = None,  # not used
-    num_inference_steps: int = 20,
+    pose_json: Optional[str] = None,  # not used; pose comes from OpenPose
+    num_inference_steps: int = 30,
     guidance_scale: float = 7.0,
-    controlnet_conditioning_scale: float = 1.0,
-    prompt: str = "a realistic photo of the SAME person, wearing the garment",
+    controlnet_conditioning_scale: float = 1.3,
+    garment_scale: float = 0.8,
+    include_arms: bool = True,
+    prompt: str = "a realistic photo of a person wearing the garment, high quality",
+    seed: Optional[int] = None,
 ) -> Image.Image:
     """
-    Pose-aware virtual try-on using ControlNet OpenPose + SD Inpaint.
+    Pose-aware virtual try-on.
 
-    Identity-preserving tweaks:
-      - Only inpaint torso region (face & legs frozen)
-      - Pre-paste cloth pattern on torso as a strong hint
+      - The garment image conditions generation through IP-Adapter
+        (`garment_scale`: 0 = ignore garment, ~1 = follow it closely).
+      - The repaint mask is the person's current top (+ arms), found by
+        clothes segmentation; `mask_image` (person-space, white = repaint)
+        overrides it.
+      - `include_arms`: set False for short-sleeved garments so the arms
+        stay as they are and the model can't invent long sleeves.
+      - OpenPose ControlNet keeps the body pose
+        (`controlnet_conditioning_scale` > 1 holds it more firmly).
+      - Everything outside the mask is copied from the input photo.
     """
+    import torch
 
     _load_models()
     pipe = CONTROLNET_PIPE
     openpose = OPENPOSE_DETECTOR
 
-    # ------------------- base images -------------------
     person_image = person_image.convert("RGB")
     cloth_image = cloth_image.convert("RGB")
 
-    w, h = person_image.size
+    # 1) Where to draw the garment: on the person's body
+    if mask_image is None:
+        mask_image = person_garment_mask(person_image, include_arms=include_arms)
+    mask_image = mask_image.convert("L").resize(person_image.size, Image.NEAREST)
 
-    # ---------- 1) compute a rough torso box ----------
-    # tweak these ratios if needed
-    top_y = int(0.20 * h)    # just below chin
-    bottom_y = int(0.80 * h) # above hips / upper thighs
-    left_x = int(0.20 * w)
-    right_x = int(0.80 * w)
+    # 2) Work at the photo's aspect ratio instead of a squashed 512x512
+    w, h = working_size(person_image.size)
+    person_small = person_image.resize((w, h), Image.LANCZOS)
+    mask_small = mask_image.resize((w, h), Image.NEAREST)
 
-    torso_box = (left_x, top_y, right_x, bottom_y)
+    # 3) Pose map
+    pose_image = openpose(person_small).resize((w, h))
 
-    # ---------- 2) create mask: white on torso, black elsewhere ----------
-    mask = Image.new("L", (w, h), 0)
-    from PIL import ImageDraw
-    draw = ImageDraw.Draw(mask)
-    draw.rectangle(torso_box, fill=255)
+    # 4) Generate
+    pipe.set_ip_adapter_scale(garment_scale)
+    generator = None if seed is None else torch.Generator("cpu").manual_seed(seed)
 
-    # ---------- 3) paste cloth into torso region as a starting hint ----------
-    base_image = person_image.copy()
-
-    # resize cloth to fit torso box
-    cloth_w = right_x - left_x
-    cloth_h = bottom_y - top_y
-    cloth_resized = cloth_image.resize((cloth_w, cloth_h))
-
-    # optional: soften edges a bit
-    cloth_resized = cloth_resized.filter(ImageFilter.GaussianBlur(radius=0.5))
-
-    base_image.paste(cloth_resized, torso_box)
-
-    # ---------- 4) generate OpenPose control image ----------
-    pose_image = openpose(person_image).resize((w, h))
-
-    # ---------- 5) run ControlNet + Inpaint ----------
     result = pipe(
         prompt=prompt,
-        image=base_image,          # has cloth roughly pasted
-        mask_image=mask,           # only torso is editable
-        control_image=pose_image,  # pose constraint
+        negative_prompt=NEGATIVE_PROMPT,
+        image=person_small,
+        mask_image=mask_small,
+        control_image=pose_image,
+        ip_adapter_image=garment_prompt_image(cloth_image),
+        height=h,
+        width=w,
         num_inference_steps=num_inference_steps,
         guidance_scale=guidance_scale,
         controlnet_conditioning_scale=controlnet_conditioning_scale,
-    )
+        generator=generator,
+    ).images[0]
 
-    return result.images[0]
+    # 5) Keep everything outside the garment region pixel-identical
+    return composite_on_original(person_image, result, mask_image)

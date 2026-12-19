@@ -11,7 +11,7 @@ st.set_page_config(
     layout="wide"
 )
 
-st.title("AR Virtual Try-On System)")
+st.title("AR Virtual Try-On System")
 
 
 #person image upload
@@ -47,13 +47,34 @@ else:
 #inference
 st.subheader("Inference Settings")
 
-col1, col2 = st.columns(2)
+col1, col2, col3 = st.columns(3)
 
 with col1:
     num_steps = st.slider("Inference Steps", 10, 75, 30)
 
 with col2:
     guidance = st.slider("Guidance Scale", 1.0, 12.0, 7.5)
+
+with col3:
+    garment_scale = st.slider(
+        "Garment strength", 0.0, 1.2, 0.8, 0.05,
+        help="How closely the result follows the uploaded clothing image.",
+    )
+
+col4, col5 = st.columns(2)
+
+with col4:
+    pose_scale = st.slider(
+        "Pose strength", 0.5, 2.0, 1.3, 0.1,
+        help="How firmly the person's original pose is kept.",
+    )
+
+with col5:
+    long_sleeves = st.checkbox(
+        "Garment has long sleeves", value=False,
+        help="Unticked: arms are left as they are (best for t-shirts / tank tops). "
+             "Ticked: arms are repainted so long sleeves can be drawn.",
+    )
 
 prompt = st.text_input(
     "Prompt",
@@ -75,10 +96,13 @@ if run_btn:
                 output = run_controlnet_tryon(
                 person_image=person_img,
                 cloth_image=cloth_img,
-                mask_image=None,  # auto cloth mask
+                mask_image=None,  # auto: segment the person's current top
                 pose_json=None,
                 num_inference_steps=num_steps,
                 guidance_scale=guidance,
+                garment_scale=garment_scale,
+                controlnet_conditioning_scale=pose_scale,
+                include_arms=long_sleeves,
                 prompt=prompt,
             )
 
