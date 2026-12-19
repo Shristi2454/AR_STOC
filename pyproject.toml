@@ -10,32 +10,42 @@ package-mode = false
 [tool.poetry.dependencies]
 python = ">=3.9.13,<3.10"
 
-# Core AI / ML
-torch = "*"
-torchvision = "*"
-diffusers = "*"
-transformers = "*"
-accelerate = "*"
-safetensors = "*"
+# Keep these pins in step with requirements.txt.
 
-# ControlNet and image processing
-opencv-python = "*"
-pillow = "*"
-numpy = "*"
-pandas = "*"
+# Core AI / ML (CPU-only torch from the PyTorch index)
+torch = { version = "2.2.0+cpu", source = "pytorch-cpu" }
+torchvision = { version = "0.17.0+cpu", source = "pytorch-cpu" }
+diffusers = "0.26.3"
+transformers = "4.37.2"
+accelerate = "0.27.2"
+safetensors = "0.4.5"
+# diffusers 0.26 imports `cached_download`, which huggingface_hub removed in 0.26
+huggingface-hub = "0.25.2"
+controlnet-aux = "0.0.9"
+
+# Image processing / data
+# torch 2.2 is built against numpy 1.x; opencv >= 4.12 requires numpy 2
+numpy = "1.25.0"
+opencv-python-headless = "4.10.0.84"
+pillow = "10.4.0"
+pandas = "2.2.3"
 
 # Experiment tracking
-clearml = "*"
+clearml = "1.17.1"
+protobuf = "3.20.3"
 
 # Web app / interface
-streamlit = "*"
+streamlit = "1.31.1"
 
 # Misc utilities
-tqdm = "*"
-altair = "4.2.2"
-controlnet-aux = "^0.0.10"
-opencv-python-headless = "^4.12.0.88"
-requests = "^2.32.5"
+tqdm = "4.67.1"
+requests = "2.32.5"
+pyyaml = "6.0.2"
+
+[[tool.poetry.source]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+priority = "explicit"
 
 [build-system]
 requires = ["poetry-core>=1.0.0"]
